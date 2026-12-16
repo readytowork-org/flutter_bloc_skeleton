@@ -1,0 +1,11 @@
+// Placeholder used by CI build checks (scripts/circleci-prepare.sh <platform> build).
+// Real values come from env/<dev|prod>/config.dart (scripts/set_env.sh or the CircleCI context).
+import 'core/utils/enum/index.dart';
+
+class Config {
+  static const baseUrl = 'https://example.com';
+  static const locale = 'en';
+  static const flavour = Flavour.development;
+  static const cacheDays = 2;
+  static const oneSignalAppId = '00000000-0000-0000-0000-000000000000';
+}

@@ -91,3 +91,6 @@ app.*.map.json
 # FVM Version Cache
 .fvm/key.properties
 *.jks
+
+# CircleCI uploader settings (filled-in copy of .circleci/.circleci.env.example)
+/.circleci/*.env

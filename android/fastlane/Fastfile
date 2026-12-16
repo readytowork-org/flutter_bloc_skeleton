@@ -75,7 +75,9 @@ platform :android do
       skip_upload_screenshots: true,
       skip_upload_changelogs: false,
       changes_not_sent_for_review: options.fetch(:track) == "production",
-      rescue_changes_not_sent_for_review: false
+      # Google rejects this flag on apps that send changes for review automatically;
+      # rescue retries without it, so one setting works for both app states.
+      rescue_changes_not_sent_for_review: true
     )
   end
 end

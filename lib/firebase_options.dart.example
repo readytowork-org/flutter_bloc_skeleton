@@ -1,0 +1,12 @@
+// Placeholder used by CI build checks (scripts/circleci-prepare.sh <platform> build).
+// Real values come from env/<dev|prod>/firebase_options.dart (flutterfire configure).
+import 'package:firebase_core/firebase_core.dart';
+
+class DefaultFirebaseOptions {
+  static const FirebaseOptions currentPlatform = FirebaseOptions(
+    apiKey: 'ci-placeholder',
+    appId: '1:123456789:android:0000000000000000',
+    messagingSenderId: '123456789',
+    projectId: 'ci-placeholder',
+  );
+}

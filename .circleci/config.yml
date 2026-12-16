@@ -1,18 +1,53 @@
+# FLUTTER SKELETON CI/CD (Flutter, Fastlane). New projects: rename the "skeleton-" cache prefix and the
+# flutter-skeleton-* contexts here and in scripts/upload-circleci-context-secrets.py.
+#   Feature branches / pull requests:  CI only: ci-build-ios + ci-build-android (unsigned, placeholder config, no credentials).
+#   develop (PR merged):  CI + CD: build → ios-testflight-dev + android-play-internal-dev
+#                         (context flutter-skeleton-development) → internal-only TestFlight + Google Play internal testing.
+#   main (PR merged):     CI: build only. Production CD runs from a release tag, never from a branch push.
+#   Tag vX.Y.Z on main (GitHub release): CI + CD: release-check → build → ios-testflight-prod +
+#                         android-play-production-draft (context flutter-skeleton-production)
+#                         → TestFlight / App Store Connect (not submitted) + Google Play production draft (not rolled out).
+#                         The release itself is done by hand in App Store Connect and Play Console.
+#   Manual (Trigger Pipeline, parameter action): ios_testflight | android_internal on any branch,
+#                         ios_production | android_production on main only.
+# Runbook: .circleci/README.md. No orbs; contexts <project>-<environment> filled with
+# scripts/upload-circleci-context-secrets.sh. Slack messages come from scripts/circleci-notify-slack.sh with
+# SLACK_WEBHOOK_URL from the deploy context. Only deploy jobs get a context, so branch and pull-request builds
+# never see signing or store credentials.
+# Branch and tag filters (not pipeline.event.name): projects connected through GitHub OAuth report pushes as
+# "webhook", so an event-name check never matches there.
 version: 2.1
 
-# Branch/PR pushes and version tags use "ci". Manual uploads select an action.
 parameters:
+  # Manual pipelines pick one upload; pushes and tags keep "ci".
   action:
     type: enum
     enum: [ci, ios_testflight, android_internal, ios_production, android_production]
     default: ci
 
+executors:
+  macos:
+    macos:
+      xcode: "26.4.1" # CircleCI image tag; 26.3.0 does not exist (see circleci.com/developer/machine/image/xcode)
+    resource_class: m4pro.medium
+  android:
+    docker:
+      - image: cimg/android:2026.08
+    # xlarge = 8 vCPU / 16 GB. On large (4 vCPU / 8 GB) a release build (Gradle + Kotlin + R8 + NDK)
+    # can run out of memory and the kernel kills the Gradle daemon.
+    resource_class: xlarge
+  base:
+    docker:
+      - image: cimg/base:stable
+    resource_class: small
+
 commands:
-  install_flutter:
+  install-flutter:
+    description: Flutter SDK from .fvmrc into ~/flutter (cached per version and arch)
     steps:
       - restore_cache:
           keys:
-            - flutter-v1-{{ arch }}-{{ checksum ".fvmrc" }}
+            - skeleton-flutter-v1-{{ arch }}-{{ checksum ".fvmrc" }}
       - run:
           name: Install the Flutter version in .fvmrc
           command: |
@@ -25,261 +60,343 @@ commands:
             echo "export PATH=$HOME/flutter/bin:\$PATH" >> "$BASH_ENV"
             "$HOME/flutter/bin/flutter" --version
       - save_cache:
-          key: flutter-v1-{{ arch }}-{{ checksum ".fvmrc" }}
-          paths:
-            - ~/flutter
+          key: skeleton-flutter-v1-{{ arch }}-{{ checksum ".fvmrc" }}
+          paths: [~/flutter]
 
-  install_ios_fastlane:
+  pub-get:
+    description: flutter pub get with ~/.pub-cache cached on .fvmrc and pubspec.lock
+    steps:
+      - restore_cache:
+          keys:
+            - skeleton-pub-v1-{{ arch }}-{{ checksum ".fvmrc" }}-{{ checksum "pubspec.lock" }}
+            - skeleton-pub-v1-{{ arch }}-{{ checksum ".fvmrc" }}-
+      - run:
+          name: flutter pub get
+          command: flutter pub get
+      - save_cache:
+          key: skeleton-pub-v1-{{ arch }}-{{ checksum ".fvmrc" }}-{{ checksum "pubspec.lock" }}
+          paths: [~/.pub-cache]
+
+  # iOS uses Swift Package Manager (no CocoaPods), so only Android has a native dependency cache.
+  restore-gradle-cache:
     steps:
       - run:
-          name: Install iOS Fastlane from Gemfile.lock
+          name: Gradle files checksum
+          command: cat android/gradle/wrapper/gradle-wrapper.properties android/*.gradle.kts android/app/build.gradle.kts android/gradle.properties | sha256sum > /tmp/gradle-sum
+      - restore_cache:
+          keys:
+            - skeleton-gradle-v1-{{ checksum "/tmp/gradle-sum" }}
+            - skeleton-gradle-v1-
+
+  save-gradle-cache:
+    steps:
+      - save_cache:
+          key: skeleton-gradle-v1-{{ checksum "/tmp/gradle-sum" }}
+          paths: [~/.gradle/caches, ~/.gradle/wrapper]
+
+  install-ios-fastlane:
+    description: Fastlane from ios/Gemfile.lock (Bundler 2.7.2)
+    steps:
+      - restore_cache:
+          keys:
+            - skeleton-gems-ios-v1-{{ arch }}-{{ checksum "ios/Gemfile.lock" }}
+      - run:
+          name: bundle install (ios)
           command: |
             set -euo pipefail
             cd ios
             gem install bundler -v 2.7.2 --no-document
             bundle _2.7.2_ config set --local path vendor/bundle
             bundle _2.7.2_ install --jobs 4 --retry 3
+      - save_cache:
+          key: skeleton-gems-ios-v1-{{ arch }}-{{ checksum "ios/Gemfile.lock" }}
+          paths: [ios/vendor/bundle]
 
-  install_android_fastlane:
+  install-android-fastlane:
+    description: Ruby and Fastlane from android/Gemfile.lock (Bundler 4.0.20)
     steps:
+      - restore_cache:
+          keys:
+            - skeleton-gems-android-v1-{{ arch }}-{{ checksum "android/Gemfile.lock" }}
       - run:
-          name: Install Android Fastlane from Gemfile.lock
+          name: bundle install (android)
           command: |
             set -euo pipefail
             sudo apt-get update -qq
             sudo apt-get install -y ruby-full ruby-dev
-            gem install bundler -v 4.0.20 --no-document
+            sudo gem install bundler -v 4.0.20 --no-document
             cd android
             bundle _4.0.20_ config set --local path vendor/bundle
             bundle _4.0.20_ install --jobs 4 --retry 3
+      - save_cache:
+          key: skeleton-gems-android-v1-{{ arch }}-{{ checksum "android/Gemfile.lock" }}
+          paths: [android/vendor/bundle]
+
+  limit-gradle-memory:
+    description: >-
+      ~/.gradle/gradle.properties overrides android/gradle.properties, so CI gets Gradle and Kotlin
+      memory limits that fit the 16 GB xlarge machine without changing local builds.
+    steps:
+      - run:
+          name: Fit Gradle and Kotlin memory to the CI machine
+          command: |
+            mkdir -p ~/.gradle
+            printf '%s\n' \
+              'org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1536m -XX:ReservedCodeCacheSize=512m -XX:+HeapDumpOnOutOfMemoryError -Dfile.encoding=UTF-8' \
+              'org.gradle.workers.max=4' \
+              'kotlin.daemon.jvmargs=-Xmx2g' \
+              > ~/.gradle/gradle.properties
+            cat ~/.gradle/gradle.properties
+
+  notify-slack:
+    description: Post the job result to Slack (SLACK_WEBHOOK_URL from the context)
+    parameters:
+      summary:
+        type: string
+    steps:
+      - run:
+          name: Slack (success)
+          when: on_success
+          command: bash scripts/circleci-notify-slack.sh success "<< parameters.summary >> succeeded"
+      - run:
+          name: Slack (failure)
+          when: on_fail
+          command: bash scripts/circleci-notify-slack.sh failure "<< parameters.summary >> failed"
 
 jobs:
-  validate_release_tag:
-    docker:
-      - image: cimg/base:stable
+  ci-build-ios:
+    executor: macos
     steps:
       - checkout
+      - install-flutter
       - run:
-          name: Require a version tag on main
-          command: bash scripts/circleci-verify-production-ref.sh tag
-      - run:
-          name: Notify rejected release tag
-          when: on_fail
-          command: bash scripts/circleci-notify-slack.sh failure "Production release tag validation failed"
-
-  ios_build:
-    macos:
-      xcode: "26.3.0"
-    resource_class: m4pro.medium
-    steps:
-      - checkout
-      - install_flutter
-      - run:
-          name: Restore development build configuration
+          name: Placeholder build configuration (no secrets)
           command: bash scripts/circleci-prepare.sh ios build
+      - pub-get
+      # No --no-pub: the build must regenerate the plugin registrant for release, which drops dev-only
+      # plugins such as integration_test (otherwise: "package dev.flutter.plugins.integration_test does not exist").
       - run:
-          name: Resolve Flutter packages
-          command: flutter pub get
-      - run:
-          name: Build unsigned iOS app
-          command: flutter build ios --release --no-codesign --no-pub
-      - run:
-          name: Notify successful iOS build
-          when: on_success
-          command: bash scripts/circleci-notify-slack.sh success "iOS CI build succeeded"
-      - run:
-          name: Notify failed iOS build
-          when: on_fail
-          command: bash scripts/circleci-notify-slack.sh failure "iOS CI build failed"
+          name: Unsigned iOS release build
+          command: flutter build ios --release --no-codesign
 
-  android_build:
-    docker:
-      - image: cimg/android:2026.08
-    resource_class: large
+  ci-build-android:
+    executor: android
     steps:
       - checkout
-      - install_flutter
+      - limit-gradle-memory
+      - install-flutter
       - run:
-          name: Restore development build configuration
+          name: Placeholder build configuration (no secrets)
           command: bash scripts/circleci-prepare.sh android build
+      - pub-get
+      - restore-gradle-cache
+      # No --no-pub: see the iOS build above.
       - run:
-          name: Resolve Flutter packages
-          command: flutter pub get
-      - run:
-          name: Build Android AAB without release credentials
-          command: flutter build appbundle --release --no-pub
-      - run:
-          name: Notify successful Android build
-          when: on_success
-          command: bash scripts/circleci-notify-slack.sh success "Android CI build succeeded"
-      - run:
-          name: Notify failed Android build
-          when: on_fail
-          command: bash scripts/circleci-notify-slack.sh failure "Android CI build failed"
+          name: Android release AAB without release credentials
+          command: flutter build appbundle --release
+      - save-gradle-cache
 
-  ios_deploy:
+  deploy-ios:
     parameters:
+      env-name:
+        description: Which context's configuration is restored; only used for names and Slack.
+        type: enum
+        enum: [development, production]
       lane:
+        description: beta = internal-only TestFlight; app_store_connect_upload = App Store Connect, not submitted.
         type: enum
         enum: [beta, app_store_connect_upload]
-      production:
-        type: boolean
-        default: false
-    macos:
-      xcode: "26.3.0"
-    resource_class: m4pro.medium
+    executor: macos
     steps:
       - checkout
       - when:
-          condition: << parameters.production >>
+          condition:
+            equal: [production, << parameters.env-name >>]
           steps:
             - run:
-                name: Verify production source
+                name: Production uploads only from a release tag or main
                 command: bash scripts/circleci-verify-production-ref.sh
-      - install_flutter
-      - install_ios_fastlane
+      - install-flutter
+      - install-ios-fastlane
       - run:
-          name: Restore iOS configuration and signing credentials
-          command: bash scripts/circleci-prepare.sh ios deploy
+          name: Restore << parameters.env-name >> configuration and signing settings from the context
+          command: bash scripts/circleci-prepare.sh ios
+      - pub-get
       - run:
-          name: Resolve Flutter packages
-          command: flutter pub get
-      - run:
-          name: Archive and upload iOS build
-          command: |
-            cd ios
-            bundle _2.7.2_ exec fastlane ios << parameters.lane >>
-      - run:
-          name: Notify successful iOS upload
-          when: on_success
-          command: bash scripts/circleci-notify-slack.sh success "iOS << parameters.lane >> upload succeeded"
-      - run:
-          name: Notify failed iOS upload
-          when: on_fail
-          command: bash scripts/circleci-notify-slack.sh failure "iOS << parameters.lane >> upload failed"
+          name: fastlane ios << parameters.lane >> (Match read-only, archive, upload)
+          command: cd ios && bundle _2.7.2_ exec fastlane ios << parameters.lane >>
+      - notify-slack:
+          summary: iOS << parameters.env-name >> upload (<< parameters.lane >>)
 
-  android_deploy:
+  deploy-android:
     parameters:
+      env-name:
+        description: Which context's configuration is restored; only used for names and Slack.
+        type: enum
+        enum: [development, production]
       lane:
+        description: internal = Play internal testing; production_draft = production draft, not rolled out.
         type: enum
         enum: [internal, production_draft]
-      production:
-        type: boolean
-        default: false
-    docker:
-      - image: cimg/android:2026.08
-    resource_class: large
+    executor: android
     steps:
       - checkout
       - when:
-          condition: << parameters.production >>
+          condition:
+            equal: [production, << parameters.env-name >>]
           steps:
             - run:
-                name: Verify production source
+                name: Production uploads only from a release tag or main
                 command: bash scripts/circleci-verify-production-ref.sh
-      - install_flutter
-      - install_android_fastlane
+      - limit-gradle-memory
+      - install-flutter
+      - install-android-fastlane
       - run:
-          name: Restore Android configuration and signing credentials
-          command: bash scripts/circleci-prepare.sh android deploy
+          name: Restore << parameters.env-name >> configuration and upload key from the context
+          command: bash scripts/circleci-prepare.sh android
+      - pub-get
+      - restore-gradle-cache
       - run:
-          name: Resolve Flutter packages
-          command: flutter pub get
+          name: fastlane android << parameters.lane >> (build AAB, upload)
+          command: cd android && bundle _4.0.20_ exec fastlane android << parameters.lane >>
+      - notify-slack:
+          summary: Android << parameters.env-name >> upload (<< parameters.lane >>)
+
+  release-check:
+    executor: base
+    steps:
+      - checkout
       - run:
-          name: Build AAB and upload to Google Play
-          command: |
-            cd android
-            bundle _4.0.20_ exec fastlane android << parameters.lane >>
-      - run:
-          name: Notify successful Android upload
-          when: on_success
-          command: bash scripts/circleci-notify-slack.sh success "Android << parameters.lane >> upload succeeded"
-      - run:
-          name: Notify failed Android upload
-          when: on_fail
-          command: bash scripts/circleci-notify-slack.sh failure "Android << parameters.lane >> upload failed"
+          name: The tag must be vX.Y.Z, match pubspec.yaml and point at a commit on main
+          command: bash scripts/circleci-verify-production-ref.sh tag
+      - notify-slack:
+          summary: Release check for $CIRCLE_TAG
 
 workflows:
-  branch_ci:
-    when: pipeline.parameters.action == "ci" and not pipeline.git.tag and (pipeline.event.name == "push" or pipeline.event.name == "pull_request")
+  # Branches. Every branch builds (CI). develop then deploys the development build (CD).
+  # main only builds: production never deploys from a branch push, only from a release tag.
+  ci-workflow:
+    when:
+      equal: [ci, << pipeline.parameters.action >>]
     jobs:
-      - ios_build:
-          context: flutter-skeleton-build
-      - android_build:
-          context: flutter-skeleton-build
-      - ios_deploy:
-          requires:
-            - ios_build
-          filters: pipeline.event.name == "push" and pipeline.git.branch == "develop"
+      - ci-build-ios:
+          filters: &branch-builds
+            branches:
+              only: /.*/
+            tags:
+              ignore: /.*/
+      - ci-build-android:
+          filters: *branch-builds
+      - deploy-ios:
+          name: ios-testflight-dev
+          env-name: development
           lane: beta
           context:
-            - flutter-skeleton-build
             - flutter-skeleton-development
-      - android_deploy:
           requires:
-            - android_build
-          filters: pipeline.event.name == "push" and pipeline.git.branch == "develop"
+            - ci-build-ios
+          filters: &deploy-branches
+            branches:
+              only:
+                - develop
+            tags:
+              ignore: /.*/
+      - deploy-android:
+          name: android-play-internal-dev
+          env-name: development
           lane: internal
           context:
-            - flutter-skeleton-build
             - flutter-skeleton-development
-
-  version_tag_release:
-    when: pipeline.parameters.action == "ci" and pipeline.event.name == "push" and pipeline.git.tag matches /^v[0-9]+\.[0-9]+\.[0-9]+$/
-    jobs:
-      - validate_release_tag:
-          filters: pipeline.git.tag matches /^v[0-9]+\.[0-9]+\.[0-9]+$/
-          context: 
-            - flutter-skeleton-build
-      - ios_deploy:
           requires:
-            - validate_release_tag
-          filters: pipeline.git.tag matches /^v[0-9]+\.[0-9]+\.[0-9]+$/
+            - ci-build-android
+          filters: *deploy-branches
+
+  # Releases: a vX.Y.Z tag (GitHub release, target main). Branch pushes never run this workflow.
+  release-workflow:
+    when:
+      equal: [ci, << pipeline.parameters.action >>]
+    jobs:
+      - release-check:
+          context:
+            - flutter-skeleton-production
+          filters: &release-tags
+            branches:
+              ignore: /.*/
+            tags:
+              only: /^v[0-9]+\.[0-9]+\.[0-9]+$/
+      - ci-build-ios:
+          requires:
+            - release-check
+          filters: *release-tags
+      - ci-build-android:
+          requires:
+            - release-check
+          filters: *release-tags
+      - deploy-ios:
+          name: ios-testflight-prod
+          env-name: production
           lane: app_store_connect_upload
-          production: true
-          context: 
+          context:
             - flutter-skeleton-production
-      - android_deploy:
           requires:
-            - validate_release_tag
-          filters: pipeline.git.tag matches /^v[0-9]+\.[0-9]+\.[0-9]+$/
+            - ci-build-ios
+          filters: *release-tags
+      - deploy-android:
+          name: android-play-production-draft
+          env-name: production
           lane: production_draft
-          production: true
-          context: 
+          context:
             - flutter-skeleton-production
+          requires:
+            - ci-build-android
+          filters: *release-tags
 
-  testflight_manual:
-    when: pipeline.parameters.action == "ios_testflight" and pipeline.event.name == "api" and not pipeline.git.tag
+  # Manual uploads: Trigger Pipeline → branch → parameter action. One upload per pipeline.
+  manual-ios-development:
+    when:
+      equal: [ios_testflight, << pipeline.parameters.action >>]
     jobs:
-      - ios_deploy:
+      - deploy-ios:
+          name: ios-testflight-dev
+          env-name: development
           lane: beta
           context:
-            - flutter-skeleton-build
             - flutter-skeleton-development
 
-  play_internal_manual:
-    when: pipeline.parameters.action == "android_internal" and pipeline.event.name == "api" and not pipeline.git.tag
+  manual-android-development:
+    when:
+      equal: [android_internal, << pipeline.parameters.action >>]
     jobs:
-      - android_deploy:
+      - deploy-android:
+          name: android-play-internal-dev
+          env-name: development
           lane: internal
           context:
-            - flutter-skeleton-build
             - flutter-skeleton-development
 
-  app_store_connect_manual:
-    when: pipeline.parameters.action == "ios_production" and pipeline.event.name == "api" and pipeline.git.branch == "main"
+  manual-ios-production:
+    when:
+      equal: [ios_production, << pipeline.parameters.action >>]
     jobs:
-      - ios_deploy:
+      - deploy-ios:
+          name: ios-testflight-prod
+          env-name: production
           lane: app_store_connect_upload
-          production: true
-          context: 
+          context:
             - flutter-skeleton-production
+          filters: &main-only
+            branches:
+              only:
+                - main
 
-  play_production_draft_manual:
-    when: pipeline.parameters.action == "android_production" and pipeline.event.name == "api" and pipeline.git.branch == "main"
+  manual-android-production:
+    when:
+      equal: [android_production, << pipeline.parameters.action >>]
     jobs:
-      - android_deploy:
+      - deploy-android:
+          name: android-play-production-draft
+          env-name: production
           lane: production_draft
-          production: true
-          context: 
+          context:
             - flutter-skeleton-production
+          filters: *main-only

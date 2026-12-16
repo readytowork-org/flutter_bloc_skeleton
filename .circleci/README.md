@@ -1,146 +1,148 @@
 # CircleCI for the Flutter skeleton
 
-CircleCI uses the Fastlane lanes already used locally. `pubspec.yaml` supplies the
-version. PR and non-`develop` branch pipelines only check unsigned iOS and
-Android builds; they do not run unit or integration tests.
+CircleCI runs the same Fastlane lanes used locally (`ios/fastlane/Fastfile`,
+`android/fastlane/Fastfile`). `pubspec.yaml` supplies the version; the lanes pick
+the next free build number. No unit or integration tests run here.
 
-| Event | CircleCI result |
-| --- | --- |
-| PR opened, or any commit pushed to a branch other than `develop` | Unsigned iOS and Android build checks; no upload |
-| Any commit pushed to `develop`, including a merge | iOS and Android build checks, then development iOS build to internal-only TestFlight and Android build to Play internal testing |
-| `v<major>.<minor>.<patch>` tag on a commit in `main` | Production iOS build to App Store Connect/TestFlight; Android production **draft** in Play Console |
-| Manual pipeline with `action=ios_testflight` or `android_internal` | The selected development upload only |
-| Manual pipeline on `main` with `action=ios_production` or `android_production` | The selected production upload only |
+| Event | CI | CD |
+| --- | --- | --- |
+| Push to a feature branch / pull request | `ci-build-ios` + `ci-build-android` (unsigned, placeholder config, no secrets) | — |
+| Push to `develop`, including a merge | `ci-build-ios` + `ci-build-android` | then dev-config upload to internal-only TestFlight and Play internal testing |
+| Push to `main`, including a merge | `ci-build-ios` + `ci-build-android` | — (production deploys only from a release tag) |
+| `v<major>.<minor>.<patch>` tag on a commit in `main`, matching `pubspec.yaml` | `release-check` → `ci-build-ios` + `ci-build-android` | then production upload to App Store Connect (not submitted) and a Play production **draft** |
+| Manual pipeline with `action=ios_testflight` or `android_internal` (any branch) | That development upload only |
+| Manual pipeline on `main` with `action=ios_production` or `android_production` | That production upload only |
 
-The Android production lane creates a draft; it does not send changes for review
-or start a rollout. The iOS production lane uploads the build to App Store
-Connect/TestFlight without submitting an App Store version for review.
-Direct pushes to `develop` also deploy; CircleCI treats them like merge commits.
-Other branch pushes and PR events do not deploy. The tag must match the version
-in `pubspec.yaml`, and its commit must be reachable from `main`.
+Production uploads never submit for review or start a rollout; finish those in
+App Store Connect and Play Console. Every upload job posts its result to Slack.
 
-## Configure CircleCI triggers
+To test the pipeline from a feature branch before merging, add that branch under
+`&deploy-branches` in `config.yml` (with a `# TEMPORARY` comment) and remove it
+when done.
 
-1. Connect `readytowork-org/flutter_bloc_skeleton` as a CircleCI project using
-   the GitHub App integration and `.circleci/config.yml` as the config file.
-   [GitHub App event triggers](https://circleci.com/docs/guides/orchestrate/github-trigger-event-options/)
-   provide the PR event used in this config.
-2. In **Project Settings → Project Setup**, keep or add **All pushes** and add
-   **PR opened** as a separate trigger. Use the default pipeline parameter
-   `action=ci` for both. All pushes covers ordinary branch commits, merges to
-   `develop`, and version tags. Do not also add **Tag pushes** or **Pushes to
-   open non-draft PRs**: those would duplicate pipelines for the same push.
-   Add **PR marked ready for review** if draft PRs are used.
-3. Protect `main`, `develop`, and `v*` release tags in GitHub. Only trusted
-   release maintainers should be able to create release tags.
-4. Create the three contexts in **Organization Settings → Contexts**. Restrict
-   deployment contexts to this project and trusted maintainers. For the
-   development context, use an expression restriction such as:
+## Starting a new project from the skeleton
 
-   ```text
-   ((pipeline.event.name == "push" and pipeline.git.branch == "develop") or
-    pipeline.event.name == "api") and not job.ssh.enabled
-   ```
+Rename, in `config.yml` and `scripts/upload-circleci-context-secrets.py`:
 
-   For the production context, replace an existing `main`-only expression restriction
-   with this single expression so tagged pipelines can use it:
+- the contexts `flutter-skeleton-development` / `flutter-skeleton-production`
+  to `<project>-development` / `<project>-production`;
+- the cache prefix `skeleton-` to the project name.
+
+The placeholder build reads the bundle ID and `applicationId` from the native
+projects, so it needs no change.
+
+## One-time setup
+
+1. **Connect the project** in CircleCI with `.circleci/config.yml`. Every push and
+   tag starts a pipeline with the default `action=ci`. Jobs are selected with
+   branch and tag `filters`, not `pipeline.event.name`: with the GitHub OAuth
+   integration pushes arrive as `webhook` events, so a `push` check never matches.
+2. **Contexts** `flutter-skeleton-development` and `flutter-skeleton-production`
+   hold the secrets. The uploader below offers to create a missing one. Afterwards,
+   in **Organization Settings → Contexts**, restrict both to this project and
+   trusted maintainers. Suggested expression restrictions (they avoid
+   `pipeline.event.name` for the same reason):
 
    ```text
-   ((pipeline.event.name == "api" and pipeline.git.branch == "main") or
-    (pipeline.event.name == "push" and pipeline.git.tag matches /^v[0-9]+\.[0-9]+\.[0-9]+$/))
+   # flutter-skeleton-development: manual dev uploads may run on any branch
+   not job.ssh.enabled
+
+   # flutter-skeleton-production: only main (manual) and vX.Y.Z tags
+   (pipeline.git.branch == "main" or pipeline.git.tag matches /^v[0-9]+\.[0-9]+\.[0-9]+$/)
    and not job.ssh.enabled
    ```
 
-   `pipeline.git.branch` is empty for a tag checkout. An old `main`-only
-   restriction would reject the release jobs. Keep “Pass secrets to builds from
-   forked pull requests” disabled.
+   `pipeline.git.branch` is empty for a tag checkout, so a `main`-only
+   restriction would reject the release jobs. Keep "Pass secrets to builds from
+   forked pull requests" off.
+3. **Upload the context variables** (next section).
+4. **Turn off GitHub Actions for the repository** before relying on CircleCI.
+   The `.github/workflows` release files also react to `v*` tags, so leaving
+   both on would upload the same release twice.
+5. Protect `main`, `develop` and `v*` tags in GitHub.
 
 ## Context variables
 
-| Context | Variables |
+Both contexts hold the same 11 names plus `SLACK_WEBHOOK_URL`, with dev or prod
+values. Pull-request and branch builds use placeholder files from
+`scripts/circleci-prepare.sh <platform> build` (`lib/*.dart.example`) and need no
+context.
+
+| Variable | Local source |
 | --- | --- |
-| `flutter-skeleton-build` | `CONFIG_DART_BASE64`, `FIREBASE_OPTIONS_BASE64`, `GOOGLE_SERVICE_PLIST_BASE64`, `ANDROID_GOOGLE_SERVICES_BASE64`, `SLACK_WEBHOOK_URL` |
-| `flutter-skeleton-development` | `ASC_JSON_KEY`, `ASC_P8_BASE64`, `FASTLANE_ENV_BASE64`, `ANDROID_KEY_PROPERTIES_BASE64`, `ANDROID_KEYSTORE_BASE64`, `PLAY_SERVICE_ACCOUNT_JSON`, `ANDROID_FASTLANE_ENV_BASE64` |
-| `flutter-skeleton-production` | All variables in the two rows above, with production values |
+| `CONFIG_DART_BASE64` | `env/<dev\|prod>/config.dart` |
+| `FIREBASE_OPTIONS_BASE64` | `env/<dev\|prod>/firebase_options.dart` |
+| `GOOGLE_SERVICE_PLIST_BASE64` | `env/<dev\|prod>/GoogleService-Info.plist` |
+| `ASC_JSON_KEY` | `env/<dev\|prod>/fastlane/store.json` (raw JSON) |
+| `ASC_P8_BASE64` | the `.p8` named by `store.json`'s `key_filepath` |
+| `FASTLANE_ENV_BASE64` | `env/<dev\|prod>/fastlane/.env`, including the Match values |
+| `ANDROID_GOOGLE_SERVICES_BASE64` | `env/<dev\|prod>/google-services.json` |
+| `ANDROID_KEY_PROPERTIES_BASE64` | `env/<dev\|prod>/key.properties`, else `android/key.properties` |
+| `ANDROID_KEYSTORE_BASE64` | `env/<dev\|prod>/release-key.jks` |
+| `PLAY_SERVICE_ACCOUNT_JSON` | `env/<dev\|prod>/fastlane/play-service-account.json` (raw JSON) |
+| `ANDROID_FASTLANE_ENV_BASE64` | `env/<dev\|prod>/fastlane/android.env` (needs `ANDROID_PACKAGE_NAME`) |
 
-Use the application IDs, Apple API key, Match repository, Android upload key,
-and Play service account that work with the local lanes. The `*_BASE64` values
-are single-line encodings of file content, for example
-`base64 < env/dev/config.dart | tr -d '\r\n'`. `ASC_JSON_KEY` and
-`PLAY_SERVICE_ACCOUNT_JSON` contain raw JSON text. `SLACK_WEBHOOK_URL` is the
-incoming webhook URL.
+The uploader validates every file before sending anything, finds the context by
+name in the organization `ORG_ID` (and offers to create it if missing), replaces
+variables of the same name and prints names, never values.
 
-| Variable | Local source file |
-| --- | --- |
-| `CONFIG_DART_BASE64` | `env/<dev-or-prod>/config.dart` |
-| `FIREBASE_OPTIONS_BASE64` | `env/<dev-or-prod>/firebase_options.dart` |
-| `GOOGLE_SERVICE_PLIST_BASE64` | `env/<dev-or-prod>/GoogleService-Info.plist` |
-| `ANDROID_GOOGLE_SERVICES_BASE64` | `env/<dev-or-prod>/google-services.json` |
-| `ASC_JSON_KEY` | `env/<dev-or-prod>/fastlane/store.json` |
-| `ASC_P8_BASE64` | The `.p8` named by `store.json`'s `key_filepath` |
-| `FASTLANE_ENV_BASE64` | `env/<dev-or-prod>/fastlane/.env` |
-| `ANDROID_KEY_PROPERTIES_BASE64` | `android/key.properties` |
-| `ANDROID_KEYSTORE_BASE64` | `env/<dev-or-prod>/release-key.jks` |
-| `PLAY_SERVICE_ACCOUNT_JSON` | `env/<dev-or-prod>/fastlane/play-service-account.json` |
-| `ANDROID_FASTLANE_ENV_BASE64` | `env/<dev-or-prod>/fastlane/android.env` |
+It reads its own settings from `.circleci/.circleci.env`, which Git ignores
+(`/.circleci/*.env`). A variable already set in your shell wins, and anything
+still missing is prompted for (the token without echo):
 
-## Upload context variables from local files
+- `ORG_ID`: the organization ID from CircleCI **Organization Settings → Overview**.
+- `CIRCLECI_TOKEN`: a personal API token from **User Settings → Personal API Tokens**.
+- `SLACK_WEBHOOK_URL` (optional): used by `--slack-webhook` instead of a prompt.
 
-Create the contexts first. Get their UUIDs with `circleci context list --json`
-or from **Organization Settings → Contexts**. Create a CircleCI personal API
-token and set it in `CIRCLECI_TOKEN`. The uploader uses the
-[CircleCI context API](https://circleci.com/docs/api/v2/index.html)
-to replace variables of the same name; it does not delete other variables.
-It prints variable names but never secret values. From the repository root:
+These are only for the uploader; none of them is stored in a context except the
+Slack webhook through `--slack-webhook`. From the repository root:
 
 ```bash
-export CIRCLECI_BUILD_CONTEXT_ID='<build-context-uuid>'
-export CIRCLECI_DEVELOPMENT_CONTEXT_ID='<development-context-uuid>'
-export CIRCLECI_PRODUCTION_CONTEXT_ID='<production-context-uuid>'
-read -rs 'CIRCLECI_TOKEN?CircleCI personal API token: '
-export CIRCLECI_TOKEN
-echo
-
+cp .circleci/.circleci.env.example .circleci/.circleci.env   # then fill it in
 scripts/upload-circleci-context-secrets.sh --type development --env env/dev --dry-run
 scripts/upload-circleci-context-secrets.sh --type development --env env/dev
+scripts/upload-circleci-context-secrets.sh --type development --slack-webhook
 scripts/upload-circleci-context-secrets.sh --type production --env env/prod --dry-run
 scripts/upload-circleci-context-secrets.sh --type production --env env/prod
-```
-
-On development, the uploader puts common app configuration in
-`flutter-skeleton-build` and signing/upload files in
-`flutter-skeleton-development`. On production, it puts both sets in
-`flutter-skeleton-production`. Upload the Slack webhook separately; the script
-prompts without echoing it:
-
-```bash
-scripts/upload-circleci-context-secrets.sh --type development --slack-webhook
 scripts/upload-circleci-context-secrets.sh --type production --slack-webhook
 ```
 
-Run `unset CIRCLECI_TOKEN` when finished. All source files stay local and
-ignored by Git. The script validates every required file before sending any
-variable. `env/prod` must be complete before its production upload can pass.
-
-The build context contains only development app configuration and Slack. It
-does not contain upload credentials. Deployment contexts are attached only to
-upload jobs. iOS Match remains read-only in CI. Build and upload jobs notify
-Slack on success or failure when `SLACK_WEBHOOK_URL` is present.
-
 ## Manual upload
 
-In CircleCI, select **Trigger Pipeline**, choose a branch, and set the `action`
-pipeline parameter to one of `ios_testflight`, `android_internal`,
-`ios_production`, or `android_production`. Production actions must use `main`.
-The default `action=ci` does not upload in a manual pipeline.
+In CircleCI, choose **Trigger Pipeline**, pick the branch and set the `action`
+parameter to `ios_testflight`, `android_internal`, `ios_production` or
+`android_production`. Production actions only run on `main`. From a terminal:
 
-This CircleCI setup is independent of GitHub Actions. The repository's existing
-GitHub Actions release workflows also contain `v*` tag triggers in the committed
-version. If GitHub Actions is enabled for this repository, the same tag may run
-both systems and attempt duplicate uploads. Confirm GitHub Actions is disabled
-before using CircleCI tag releases. This setup does not require changing any
-GitHub Actions workflow.
+```bash
+curl -X POST https://circleci.com/api/v2/project/gh/readytowork-org/flutter_bloc_skeleton/pipeline \
+  -H "Circle-Token: $CIRCLECI_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"branch":"develop","parameters":{"action":"android_internal"}}'
+```
 
-Validate the config with `circleci config validate .circleci/config.yml` if
-the CircleCI CLI is installed. Then check a PR build pipeline, a commit on
-`develop`, and finally a protected version tag after all contexts are set.
+## Notes
+
+- Flutter comes from `.fvmrc` (the same pin `fvm` uses locally).
+- iOS jobs run on `macos` Xcode 26.4.1, `m4pro.medium`. Pick tags from
+  circleci.com/developer/machine/image/xcode; a tag that does not exist (such as
+  26.3.0) rejects the job as "not a valid resource class". iOS signing uses
+  read-only Match from the values in `FASTLANE_ENV_BASE64`.
+- Android jobs run on `xlarge` (16 GB) with Gradle and Kotlin memory limits
+  written to `~/.gradle/gradle.properties`; on `large` the release build can run
+  out of memory ("Gradle build daemon disappeared").
+- CI builds run `flutter build` without `--no-pub`, so the release plugin
+  registrant drops dev-only plugins such as `integration_test`.
+- The Play production lane sets `rescue_changes_not_sent_for_review: true`, so it
+  works whether or not the app sends changes for review automatically.
+- Validate config changes with `circleci config validate .circleci/config.yml`.
+
+## Build speed and superseded pushes
+
+- **Caches** (keys start with `skeleton-`): Flutter SDK (on `.fvmrc`),
+  `~/.pub-cache` (on `pubspec.lock`), Gradle `~/.gradle` (on the Android Gradle
+  files) and the Fastlane gems (on each `Gemfile.lock`). iOS uses Swift Package
+  Manager, so there is no CocoaPods cache. To force a clean cache, bump the `v1`
+  in the key.
+- **Auto-cancel redundant workflows**: in **Project Settings → Advanced**, turn on
+  *Auto-cancel redundant workflows*. A new push to the same branch then cancels the
+  older, still-running workflow. CircleCI never auto-cancels on the default branch,
+  so a running dev upload there always finishes.
